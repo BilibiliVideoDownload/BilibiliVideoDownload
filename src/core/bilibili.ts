@@ -84,16 +84,23 @@ const addDownload = (videoList: VideoData[] | TaskData[]) => {
   return taskList
 }
 
-/**
- *
- * @returns 保存cookie中的bfe_id
- */
+// 只保存 bfe_id 的值，避免将整个 Set-Cookie（含属性）当成下次请求的值。
 const saveResponseCookies = (cookies: string[]) => {
-  if (cookies && cookies.length) {
-    const cookiesString = cookies.join(';')
-    console.log('bfe: ', cookiesString)
-    store.settingStore(pinia).setBfeId(cookiesString)
+  const bfeId = cookies?.find(cookie => cookie.startsWith('bfe_id='))?.split(';')[0].slice('bfe_id='.length)
+  if (bfeId) store.settingStore(pinia).setBfeId(bfeId)
+}
+
+const getPlayerHeaders = (bvid: string) => {
+  const { SESSDATA, bfeId } = store.settingStore(pinia)
+  const headers: Record<string, string> = {
+    'User-Agent': UA,
+    referer: `https://www.bilibili.com/video/${bvid}/`
   }
+  const cookies = []
+  if (SESSDATA) cookies.push(`SESSDATA=${SESSDATA}`)
+  if (bfeId && !/[;\s]/.test(bfeId) && !bfeId.startsWith('bfe_id=')) cookies.push(`bfe_id=${bfeId}`)
+  if (cookies.length) headers.cookie = cookies.join('; ')
+  return headers
 }
 
 /**
@@ -169,54 +176,55 @@ const parseHtml = (html: string, type: string, url: string) => {
   }
 }
 
-const parseBV = async (html: string, url: string) => {
+// 两段数据可能分散在不同的脚本中，不能依赖相邻标签或脚本顺序。
+const readPageJSON = (html: string, pattern: RegExp) => {
+  const match = html.match(pattern)
+  if (!match) return
   try {
-    const videoInfo = html.match(/\<\/script\>\<script\>window\.\_\_INITIAL\_STATE\_\_\=([\s\S]*?)\;\(function\(\)/)
-    if (!videoInfo) throw new Error('parse bv error')
-    const { videoData } = JSON.parse(videoInfo[1])
-    // 获取视频下载地址
-    let acceptQuality = null
-    try {
-      let downLoadData: any = html.match(/\<script\>window\.\_\_playinfo\_\_\=([\s\S]*?)\<\/script\>\<script\>window\.\_\_INITIAL\_STATE\_\_\=/)
-      if (!downLoadData) throw new Error('parse bv error')
-      downLoadData = JSON.parse(downLoadData[1])
-      acceptQuality = {
-        accept_quality: downLoadData.data.accept_quality,
-        video: downLoadData.data.dash.video,
-        audio: downLoadData.data.dash.audio
-      }
-    } catch (error) {
-      acceptQuality = await getAcceptQuality(videoData.cid, videoData.bvid)
-    }
-    const obj: VideoData = {
-      id: '',
-      title: videoData.title,
-      url,
-      bvid: videoData.bvid,
-      cid: videoData.cid,
-      cover: videoData.pic,
-      createdTime: -1,
-      quality: -1,
-      view: videoData.stat.view,
-      danmaku: videoData.stat.danmaku,
-      reply: videoData.stat.reply,
-      duration: formatSeconed(videoData.duration),
-      up: videoData.hasOwnProperty('staff') ? videoData.staff.map((item: any) => ({ name: item.name, mid: item.mid })) : [{ name: videoData.owner.name, mid: videoData.owner.mid }],
-      qualityOptions: acceptQuality.accept_quality.map((item: any) => ({ label: qualityMap[item], value: item })),
-      page: parseBVPageData(videoData, url),
-      subtitle: [],
-      video: acceptQuality.video ? acceptQuality.video.map((item: any) => ({ id: item.id, cid: videoData.cid, url: item.baseUrl })) : [],
-      audio: acceptQuality.audio ? acceptQuality.audio.map((item: any) => ({ id: item.id, cid: videoData.cid, url: item.baseUrl })) : [],
-      filePathList: [],
-      fileDir: '',
-      size: -1,
-      downloadUrl: { video: '', audio: '' }
-    }
-    console.log('bv')
-    console.log(obj)
-    return obj
-  } catch (error: any) {
-    throw new Error(error)
+    return JSON.parse(match[1])
+  } catch {
+    return undefined
+  }
+}
+
+const parseBV = async (html: string, url: string): Promise<VideoData> => {
+  const state = readPageJSON(html, /window\.__INITIAL_STATE__\s*=\s*(\{[\s\S]*?\})\s*;?\s*(?:\(function\s*\(|<\/script>)/)
+  const videoData = state?.videoData
+  if (!videoData?.bvid || !videoData.pages?.length) {
+    throw new Error('页面中未找到视频信息，请确认链接可正常播放')
+  }
+  const page = parseBVPageData(videoData, url)
+  // 多 P 视频的 videoData.cid 通常指向第 1 P，页面顶层的 cid 才是当前分 P。
+  const selected = Number(new URL(url).searchParams.get('p'))
+  const cid = state.cid || page.find(item => item.page === selected)?.cid || videoData.cid
+  const play = readPageJSON(html, /window\.__playinfo__\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/)?.data
+  const acceptQuality = play?.dash?.video?.length && play.accept_quality?.length
+    ? { accept_quality: play.accept_quality, video: play.dash.video, audio: play.dash.audio }
+    : await getAcceptQuality(cid, videoData.bvid)
+
+  return {
+    id: '',
+    title: videoData.title,
+    url,
+    bvid: videoData.bvid,
+    cid,
+    cover: videoData.pic,
+    createdTime: -1,
+    quality: -1,
+    view: videoData.stat.view,
+    danmaku: videoData.stat.danmaku,
+    reply: videoData.stat.reply,
+    duration: formatSeconed(videoData.duration),
+    up: videoData.staff?.length ? videoData.staff.map((item: any) => ({ name: item.name, mid: item.mid })) : [{ name: videoData.owner.name, mid: videoData.owner.mid }],
+    qualityOptions: acceptQuality.accept_quality.map((item: number) => ({ label: qualityMap[item], value: item })),
+    page,
+    subtitle: [],
+    video: acceptQuality.video ? acceptQuality.video.map((item: any) => ({ id: item.id, cid, url: item.baseUrl })) : [],
+    audio: acceptQuality.audio ? acceptQuality.audio.map((item: any) => ({ id: item.id, cid, url: item.baseUrl })) : [],
+    filePathList: [],
+    fileDir: '',
+    size: -1,
+    downloadUrl: { video: '', audio: '' }
   }
 }
 
@@ -293,22 +301,20 @@ const parseSS = async (html: string) => {
 }
 
 // 获取视频清晰度列表
-const getAcceptQuality = async (cid: string, bvid: string) => {
-  const SESSDATA = store.settingStore(pinia).SESSDATA
-  const bfeId = store.settingStore(pinia).bfeId
+const getAcceptQuality = async (cid: number, bvid: string) => {
   const config = {
-    headers: {
-      'User-Agent': `${UA}`,
-      cookie: `SESSDATA=${SESSDATA};bfe_id=${bfeId}`
-    },
+    headers: getPlayerHeaders(bvid),
     responseType: 'json'
   }
-  const { body: { data: { accept_quality, dash: { video, audio } } }, headers: { 'set-cookie': responseCookies } } = await window.electron.got(
+  const { body, headers } = await window.electron.got(
     `https://api.bilibili.com/x/player/playurl?cid=${cid}&bvid=${bvid}&qn=127&type=&otype=json&fourk=1&fnver=0&fnval=80&session=68191c1dc3c75042c6f35fba895d65b0`,
     config
   )
-  // 保存返回的cookies
-  saveResponseCookies(responseCookies)
+  if (!body.data?.dash?.video?.length || !body.data.accept_quality?.length) {
+    throw new Error(body.code ? `获取清晰度失败（${body.code}）：${body.message}` : '当前视频未返回可用的播放信息')
+  }
+  saveResponseCookies(headers['set-cookie'])
+  const { accept_quality, dash: { video, audio } } = body.data
   return {
     accept_quality,
     video,
@@ -318,14 +324,8 @@ const getAcceptQuality = async (cid: string, bvid: string) => {
 
 // 获取指定清晰度视频下载地址
 const getDownloadUrl = async (cid: number, bvid: string, quality: number) => {
-  const SESSDATA = store.settingStore(pinia).SESSDATA
-  const bfeId = store.settingStore(pinia).bfeId
   const config = {
-    headers: {
-      'User-Agent': `${UA}`,
-      // bfe_id必须要加
-      cookie: `SESSDATA=${SESSDATA};bfe_id=${bfeId}`
-    },
+    headers: getPlayerHeaders(bvid),
     responseType: 'json'
   }
   const { body: { data: { dash } }, headers: { 'set-cookie': responseCookies } } = await window.electron.got(
@@ -342,13 +342,8 @@ const getDownloadUrl = async (cid: number, bvid: string, quality: number) => {
 
 // 获取视频字幕
 const getSubtitle = async (cid: number, bvid: string) => {
-  const SESSDATA = store.settingStore(pinia).SESSDATA
-  const bfeId = store.settingStore(pinia).bfeId
   const config = {
-    headers: {
-      'User-Agent': `${UA}`,
-      cookie: `SESSDATA=${SESSDATA};bfe_id=${bfeId}`
-    },
+    headers: getPlayerHeaders(bvid),
     responseType: 'json'
   }
   const { body: { data: { subtitle } } } = await window.electron.got(`https://api.bilibili.com/x/player/v2?cid=${cid}&bvid=${bvid}`, config)
@@ -399,7 +394,7 @@ const parseBVPageData = ({ bvid, title, pages }: { bvid: string, title: string, 
       duration: formatSeconed(item.duration),
       cid: item.cid,
       bvid: bvid,
-      url: `${url}?p=${item.page}`
+      url: `https://www.bilibili.com/video/${bvid}/?p=${item.page}`
     }))
   }
 }
